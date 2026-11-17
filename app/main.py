@@ -45,9 +45,11 @@ from app.process_manager import (
     NoActiveModel,
     NoCapacity,
     Registry,
+    ShadowConflict,
     SwapConflict,
     WorkerHandle,
 )
+from app.shadow import ShadowManager, ShadowRequestError
 
 logger = logging.getLogger("qc.service")
 logging.basicConfig(
@@ -66,6 +68,11 @@ MAX_TIMEOUT_MS = 600_000
 SWAP_WAIT_SECONDS = float(os.environ.get("SWAP_WAIT_SECONDS", "3"))
 # How long shutdown waits for accepted inference to finish before killing workers.
 SHUTDOWN_GRACE_SECONDS = float(os.environ.get("SHUTDOWN_GRACE_SECONDS", "20"))
+# Shadow evaluation tuning.
+SHADOW_PROBE_TIMEOUT_SECONDS = float(os.environ.get("SHADOW_PROBE_TIMEOUT_SECONDS", "30"))
+SHADOW_SETTLE_TIMEOUT_SECONDS = float(os.environ.get("SHADOW_SETTLE_TIMEOUT_SECONDS", "60"))
+SHADOW_MAX_CONCURRENCY = int(os.environ.get("SHADOW_MAX_CONCURRENCY", "32"))
+MAX_SHADOW_SAMPLE_LIMIT = 1_000_000
 
 
 # ---------------------------------------------------------------------------
@@ -156,6 +163,8 @@ class ModelUpload(BaseModel):
 class SlotView(BaseModel):
     slot_id: str
     version: Optional[str]
+    role: str = "model"
+    shadow_id: Optional[str] = None
     process_state: str
     pid: Optional[int]
     in_flight: int
@@ -188,6 +197,138 @@ class SwapResult(BaseModel):
     load_seconds: float
 
 
+class ShadowCreateRequest(BaseModel):
+    version: str = Field(
+        ...,
+        description=(
+            "Candidate id. It is kept separate from the model-version registry, "
+            "so a shadow candidate can never be promoted or served."
+        ),
+    )
+    weights: List[List[float]] = Field(..., description="(n_classes x n_features) matrix")
+    bias: List[float] = Field(..., description="Bias vector of length n_classes")
+    labels: List[str] = Field(
+        ...,
+        description=(
+            "Label set; must be exactly equal (not just the same size) to the "
+            "active version's label set."
+        ),
+    )
+    sample_limit: int = Field(
+        ...,
+        ge=1,
+        le=MAX_SHADOW_SAMPLE_LIMIT,
+        description=(
+            "Maximum number of newly admitted /infer requests to mirror. "
+            "Sampling stops when the limit is reached."
+        ),
+    )
+    test_features: Optional[List[float]] = Field(
+        None,
+        description=(
+            "Vector for the candidate's smoke test; defaults to zeros. Must match "
+            "the active version's feature width."
+        ),
+    )
+    expected_active_version: Optional[str] = Field(
+        None,
+        description=(
+            "Optional optimistic guard: refuse if this is not the active version "
+            "at creation time."
+        ),
+    )
+    slow_load_ms: int = Field(
+        0,
+        ge=0,
+        le=60_000,
+        description="Demo hook: delay candidate readiness (the official path is unaffected).",
+    )
+
+
+class ShadowSampleView(BaseModel):
+    seq: int
+    inference_id: str
+    outcome: str
+    comparison_reason: Optional[str]
+    official_label: Optional[str]
+    official_score: Optional[float]
+    official_elapsed_ms: Optional[float]
+    official_error: Optional[str]
+    candidate_label: Optional[str]
+    candidate_score: Optional[float]
+    candidate_elapsed_ms: Optional[float]
+    candidate_error: Optional[str]
+    admitted_at: float
+
+
+class ShadowView(BaseModel):
+    id: str
+    state: str
+    candidate_version: str
+    baseline_version: str
+    sample_limit: int
+    admitted: int
+    settled: int
+    pending: int
+    agreed: int
+    disagreed: int
+    uncomparable: int
+    official_ok: int
+    official_errors: int
+    candidate_ok: int
+    candidate_errors: int
+    agreement_rate: Optional[float]
+    uncomparable_reasons: Dict[str, int]
+    termination_reason: Optional[str]
+    termination_detail: Optional[str]
+    slot_id: str
+    pid: Optional[int]
+    process_exited: bool
+    slot_released: bool
+    samples: List[ShadowSampleView]
+    samples_truncated: bool
+    events: List[Dict[str, Any]]
+    created_at: float
+    started_at: float
+    finished_at: Optional[float]
+
+
+class ShadowSummary(BaseModel):
+    id: str
+    state: str
+    candidate_version: str
+    baseline_version: str
+    sample_limit: int
+    admitted: int
+    settled: int
+    pending: int
+    agreed: int
+    disagreed: int
+    uncomparable: int
+    agreement_rate: Optional[float]
+    termination_reason: Optional[str]
+    slot_id: str
+    pid: Optional[int]
+    process_exited: bool
+    slot_released: bool
+    created_at: float
+    finished_at: Optional[float]
+
+
+class ShadowListResponse(BaseModel):
+    active_version: Optional[str]
+    evaluations: List[ShadowSummary]
+
+
+class ShadowStopResponse(BaseModel):
+    id: str
+    state: str
+    accepted: bool
+    termination_reason: Optional[str]
+    termination_detail: Optional[str]
+    pending: int
+
+
 # ---------------------------------------------------------------------------
 # Inference service
 # ---------------------------------------------------------------------------
@@ -205,6 +346,7 @@ class InferenceService:
         self._background: set[asyncio.Task] = set()
         self._swap_lock = asyncio.Lock()  # serialises swaps inside this process
         self._lock_file: Any = None
+        self.shadow: Optional[ShadowManager] = None
 
     # -- lifecycle -------------------------------------------------------
     async def startup(self) -> None:
@@ -229,6 +371,16 @@ class InferenceService:
             timeout=httpx.Timeout(connect=5.0, read=None, write=None, pool=None),
             limits=httpx.Limits(max_connections=512, max_keepalive_connections=128),
         )
+        self.shadow = ShadowManager(
+            registry=self.registry,
+            client_getter=lambda: self.client,
+            staging_dir=STAGING_DIR,
+            work_dir=WORK_DIR,
+            probe_timeout_seconds=SHADOW_PROBE_TIMEOUT_SECONDS,
+            settle_timeout_seconds=SHADOW_SETTLE_TIMEOUT_SECONDS,
+            max_probe_concurrency=SHADOW_MAX_CONCURRENCY,
+        )
+        self.shadow.start()
         self._drain_task = asyncio.create_task(self._drain_loop())
         bootstrap_version = os.environ.get("BOOTSTRAP_VERSION")
         bootstrap_model = os.environ.get("BOOTSTRAP_MODEL")
@@ -256,6 +408,11 @@ class InferenceService:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self._drain_task
             self._drain_task = None
+        # Shadow evaluations first: stop sampling, settle sampled requests,
+        # then stop the shadow processes and release their slots.  Bounded.
+        if self.shadow is not None:
+            with contextlib.suppress(Exception):
+                await self.shadow.shutdown()
         # Let accepted inference settle so no in-flight work is killed halfway
         # and no worker is left orphaned.  Bounded so shutdown cannot hang.
         if self._background:
@@ -277,6 +434,7 @@ class InferenceService:
             with contextlib.suppress(Exception):
                 self.manager.shutdown()
             self.manager = None
+        self.shadow = None
         if self._lock_file is not None:
             with contextlib.suppress(Exception):
                 self._lock_file.close()
@@ -301,9 +459,12 @@ class InferenceService:
         A slot that is draining with zero in-flight work is about to be freed
         by the drain loop; waiting a couple of seconds avoids spurious 429s
         without ever exceeding two processes.  If the drain is held up by real
-        in-flight work the wait expires and the caller gets 429.
+        in-flight work the wait expires and the caller gets 429.  A shadow
+        evaluation borrowing the free slot never blocks a swap: it is stopped
+        (settling its samples and exiting its process) before the retry.
         """
         deadline = time.monotonic() + SWAP_WAIT_SECONDS
+        preempted = False
         while True:
             try:
                 return self.registry.reserve_any_slot(version)
@@ -315,6 +476,20 @@ class InferenceService:
                     detail={"error": "version_exists", "message": str(exc)},
                 ) from exc
             except NoCapacity as exc:
+                if (
+                    not preempted
+                    and self.shadow is not None
+                    and self.shadow.has_active()
+                ):
+                    preempted = True
+                    remaining = max(0.5, deadline - time.monotonic())
+                    freed = await self.shadow.preempt_for_swap(timeout=remaining)
+                    logger.info(
+                        "preempted shadow evaluation for upload %s (slot freed=%s)",
+                        version,
+                        freed,
+                    )
+                    continue
                 if time.monotonic() >= deadline:
                     raise HTTPException(
                         status_code=429,
@@ -468,6 +643,7 @@ class InferenceService:
                         version,
                         int(ready["n_features"]),
                         int(ready.get("n_classes", 0)),
+                        labels=ready.get("labels"),
                     )
 
                 try:
@@ -516,6 +692,11 @@ class InferenceService:
                     old_version,
                     handle.pid,
                 )
+                # A shadow evaluation is tied to the baseline it was created
+                # against.  A change of active version ends it (its samples are
+                # settled, then its process is stopped and its slot released).
+                if self.shadow is not None:
+                    await self.shadow.active_version_changed(version)
                 return SwapResult(
                     version=version,
                     previous_version=old_version,
@@ -644,12 +825,45 @@ class InferenceService:
             payload["slow_ms"] = slow_ms
         inference_id = uuid.uuid4().hex
 
+        # Mirror the request on any running shadow evaluation.  This happens
+        # synchronously at admission (so the sample limit cannot be exceeded),
+        # starts a separate task, and cannot delay or alter the official call.
+        # Even an unexpected bookkeeping bug must not fail official inference.
+        shadow_sample = None
+        if self.shadow is not None:
+            try:
+                shadow_sample = self.shadow.admit(version, features, inference_id)
+            except Exception:
+                logger.exception("shadow admission failed; official request continues")
+
         # Shield the worker call from this request's timeout/cancellation.  The
         # in-flight counter must only clear when the model process is actually
         # done; a 504 or disconnected client must not fake completion.
         task = asyncio.create_task(self._proxy_inference(version, handle, payload))
         self._background.add(task)
-        task.add_done_callback(self._background.discard)
+
+        def _official_done(done: asyncio.Task) -> None:
+            self._background.discard(done)
+            if shadow_sample is None:
+                return
+            # Record the *actual* official result even if the client already
+            # got a 504 and stopped waiting: the comparison uses real results.
+            try:
+                result = done.result()
+            except asyncio.CancelledError:
+                shadow_sample.official_done(None, None, None, error="official_cancelled")
+            except Exception as exc:
+                shadow_sample.official_done(
+                    None, None, None, error=f"{type(exc).__name__}: {str(exc)[:280]}"
+                )
+            else:
+                shadow_sample.official_done(
+                    result.get("label"),
+                    _float_or_none(result.get("score")),
+                    _float_or_none(result.get("elapsed_ms")),
+                )
+
+        task.add_done_callback(_official_done)
 
         started = time.perf_counter()
         try:
@@ -725,7 +939,13 @@ class InferenceService:
         total_completed = 0
         active = snapshot["active_version"]
         for slot in snapshot["slots"]:
-            handle = self.handles.get(slot["version"]) if slot["version"] else None
+            handle: Any = None
+            if slot.get("role") == "shadow":
+                if self.shadow is not None:
+                    ev = self.shadow.get(slot.get("shadow_id") or "")
+                    handle = ev.handle if ev is not None else None
+            elif slot["version"]:
+                handle = self.handles.get(slot["version"])
             alive = handle.alive() if handle is not None else None
             total_in_flight += int(slot["in_flight"])
             total_accepted += int(slot["accepted"])
@@ -734,6 +954,8 @@ class InferenceService:
                 SlotView(
                     slot_id=slot["slot_id"],
                     version=slot["version"],
+                    role=slot.get("role", "model"),
+                    shadow_id=slot.get("shadow_id"),
                     process_state=slot["process_state"],
                     pid=slot["pid"],
                     in_flight=int(slot["in_flight"]),
@@ -755,6 +977,13 @@ class InferenceService:
                 snapshot["versions"].values(), key=lambda v: v.get("created_at", 0)
             ),
         )
+
+
+def _float_or_none(value: Any) -> Optional[float]:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
 
 
 def _new_manager() -> Any:
@@ -790,7 +1019,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="Edge QC Classifier Inference Service",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "Linear classifier inference with live model replacement on an edge QC "
         "machine that can host at most **two model processes**.\n\n"
@@ -802,9 +1031,25 @@ app = FastAPI(
         "are pinned to the version active when accepted. `timeout_ms` (or "
         "`timeout_seconds`) bounds the *client wait only*: on expiry you get 504 "
         "while the worker keeps working and keeps its slot.\n"
+        "* `POST /admin/shadow-evaluations` loads a candidate in a **free** slot "
+        "and mirrors newly admitted `/infer` requests to it. Official responses "
+        "never wait for, or use, the candidate. Results count agreements, "
+        "disagreements and uncomparable samples from the two real worker "
+        "results. Refused with 429 when no slot is free. Sampling stops at "
+        "`sample_limit` or on stop; results are final after sampled requests "
+        "settle. A change of active version or the shadow process exiting ends "
+        "the evaluation with a stated reason. The slot is released only after "
+        "the shadow process has exited.\n"
+        "* `GET /admin/shadow-evaluations` lists evaluations; "
+        "`GET /admin/shadow-evaluations/{id}` returns counts and per-request "
+        "detail; `POST /admin/shadow-evaluations/{id}/stop` stops sampling.\n"
         "* `GET /admin/status` shows the active version, in-flight counts and each "
-        "process slot's state (`loading` / `active` / `draining` / `idle`).\n\n"
+        "process slot's state (`loading` / `active` / `draining` / `shadow` / "
+        "`idle`).\n\n"
         "**Demos**\n"
+        "- Shadow evaluation: upload `v1`, create a shadow with a compatible "
+        "candidate and `sample_limit: 3`, send three `/infer` calls, then read "
+        "the evaluation result.\n"
         "- Slow inference: `POST /infer` with `slow_ms: 3000`, `timeout_ms: 200`, "
         "then watch `/admin/status` and try uploading another version: while the "
         "drained version still works, only one slot is free.\n"
@@ -912,6 +1157,155 @@ def versions() -> Dict[str, Any]:
             snapshot["versions"].values(), key=lambda v: v.get("created_at", 0)
         ),
     }
+
+
+def _shadow_to_view(ev: Any) -> ShadowView:
+    return ShadowView(**ev.view())
+
+
+def _shadow_to_summary(ev: Any) -> ShadowSummary:
+    view = ev.view()
+    return ShadowSummary(
+        **{
+            key: view[key]
+            for key in ShadowSummary.model_fields
+            if key in view
+        }
+    )
+
+
+def _shadow_errors(exc: Exception) -> HTTPException:
+    if isinstance(exc, ShadowRequestError):
+        return HTTPException(
+            status_code=422,
+            detail={"error": "shadow_candidate_invalid", "message": str(exc)},
+        )
+    if isinstance(exc, NoActiveModel):
+        return HTTPException(
+            status_code=409,
+            detail={"error": "no_active_model", "message": str(exc)},
+        )
+    if isinstance(exc, NoCapacity):
+        return HTTPException(
+            status_code=429,
+            detail={
+                "error": "capacity_exhausted",
+                "message": str(exc),
+                "active_version": service.registry.active_version(),
+            },
+            headers={"Retry-After": "1"},
+        )
+    if isinstance(exc, ShadowConflict):
+        return HTTPException(
+            status_code=409,
+            detail={"error": "shadow_conflict", "message": str(exc)},
+        )
+    raise exc
+
+
+@app.post(
+    "/admin/shadow-evaluations",
+    response_model=ShadowView,
+    status_code=201,
+    responses={
+        409: {"description": "No active model, id conflict, or expected version mismatch"},
+        422: {"description": "Candidate is dimensionally or categorically incompatible"},
+        429: {"description": "Both model process slots are occupied; no slot for the shadow"},
+    },
+    tags=["shadow"],
+    summary="Start a shadow evaluation of a candidate classifier",
+)
+async def create_shadow_evaluation(payload: ShadowCreateRequest) -> ShadowView:
+    """Load a candidate in one free model slot and mirror new inference to it.
+
+    The candidate never serves official traffic: `/infer` responses come from,
+    and wait only for, the active version.  Each mirrored request is compared
+    only after both versions actually returned, so an official 504 / client
+    disconnect still counts once the worker finishes.  Sampling stops at
+    ``sample_limit`` or on explicit stop; the result is reported after the
+    sampled requests settle.  The slot is released only after the shadow
+    process has exited.
+    """
+    if not VERSION_RE.match(payload.version):
+        raise HTTPException(
+            status_code=422,
+            detail="version must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+        )
+    assert service.shadow is not None
+    try:
+        ev = await service.shadow.create(
+            version=payload.version,
+            weights=payload.weights,
+            bias=payload.bias,
+            labels=payload.labels,
+            sample_limit=payload.sample_limit,
+            test_features=payload.test_features,
+            slow_load_ms=payload.slow_load_ms,
+            expected_active_version=payload.expected_active_version,
+        )
+    except (ShadowRequestError, NoActiveModel, NoCapacity, ShadowConflict) as exc:
+        raise _shadow_errors(exc) from exc
+    return _shadow_to_view(ev)
+
+
+@app.get(
+    "/admin/shadow-evaluations",
+    response_model=ShadowListResponse,
+    tags=["shadow"],
+    summary="List shadow evaluations",
+)
+def list_shadow_evaluations() -> ShadowListResponse:
+    assert service.shadow is not None
+    return ShadowListResponse(
+        active_version=service.registry.active_version(),
+        evaluations=[_shadow_to_summary(ev) for ev in service.shadow.list()],
+    )
+
+
+@app.get(
+    "/admin/shadow-evaluations/{evaluation_id}",
+    response_model=ShadowView,
+    responses={404: {"description": "Unknown evaluation id"}},
+    tags=["shadow"],
+    summary="Shadow evaluation result (counts, per-request detail, reason)",
+)
+def get_shadow_evaluation(evaluation_id: str) -> ShadowView:
+    assert service.shadow is not None
+    ev = service.shadow.get(evaluation_id)
+    if ev is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "shadow_not_found", "message": f"no evaluation {evaluation_id!r}"},
+        )
+    return _shadow_to_view(ev)
+
+
+@app.post(
+    "/admin/shadow-evaluations/{evaluation_id}/stop",
+    response_model=ShadowStopResponse,
+    responses={404: {"description": "Unknown evaluation id"}},
+    tags=["shadow"],
+    summary="Stop sampling; settle what was sampled, then report and free the slot",
+)
+async def stop_shadow_evaluation(evaluation_id: str) -> ShadowStopResponse:
+    assert service.shadow is not None
+    before = service.shadow.get(evaluation_id)
+    if before is None:
+        raise HTTPException(
+            status_code=404,
+            detail={"error": "shadow_not_found", "message": f"no evaluation {evaluation_id!r}"},
+        )
+    already_terminal = before.state in ("completed", "failed")
+    ev = service.shadow.request_stop(evaluation_id)
+    assert ev is not None
+    return ShadowStopResponse(
+        id=ev.id,
+        state=ev.state,
+        accepted=not already_terminal,
+        termination_reason=ev.termination_reason,
+        termination_detail=ev.termination_detail,
+        pending=ev.pending,
+    )
 
 
 @app.get(

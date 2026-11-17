@@ -8,6 +8,10 @@ running a third model process.
 ```
 POST /infer           classify a feature vector (with optional client timeout)
 POST /admin/models    upload weights/bias/labels and hot-swap the model in
+POST /admin/shadow-evaluations              start a shadow evaluation
+GET  /admin/shadow-evaluations              list evaluations
+GET  /admin/shadow-evaluations/{id}         result: counts + per-request detail
+POST /admin/shadow-evaluations/{id}/stop    stop sampling, settle, report
 GET  /admin/versions  version registry
 GET  /admin/status    active version, in-flight counts, per-process state
 GET  /healthz         liveness
@@ -116,6 +120,59 @@ Two fixed slots, `slot-0` and `slot-1`, are the two-process budget.
   is released and, if it was active, the service reports 503 (no active model)
   rather than routing to a dead process.
 
+## Shadow evaluation
+
+A production engineer can ask "how would this candidate change the live
+defect decisions?" without giving the candidate any traffic and without
+risking the official path.
+
+`POST /admin/shadow-evaluations` accepts `weights`, `bias`, `labels`,
+`sample_limit` and an optional `test_features` / `expected_active_version`. The
+candidate must have **exactly the active version's feature width and label
+set** (otherwise 422). It is loaded in a **free** process slot; when both slots
+are occupied the request is refused immediately with **429** -- no waiting, and
+the active or draining version is untouched.
+
+While the evaluation runs:
+
+* Only `/infer` requests **admitted after** the evaluation started are
+  mirrored. Each mirror probe runs in its own task after the official worker
+  call has been started. The official response never waits for, and never
+  contains, the candidate's result.
+* A sample is compared from the **two actual worker results**: `agree` when
+  the labels match, `disagree` when they differ. If the official request got a
+  504 or its client disconnected, the shielded official call still finishes
+  inside its worker and the sample is still counted. A candidate error only
+  makes that sample `uncomparable`; it cannot fail or delay `/infer`.
+* `GET /admin/shadow-evaluations/{id}` returns `admitted`, `settled`,
+  `agreed`, `disagreed`, `uncomparable` (with `uncomparable_reasons`),
+  `agreement_rate` (over comparable samples) and the per-request detail.
+
+Stopping and results:
+
+| termination_reason | when |
+| --- | --- |
+| `sample_limit_reached` | the configured number of requests was mirrored |
+| `stopped_by_operator` | `POST /admin/shadow-evaluations/{id}/stop` |
+| `active_version_changed` | the in-service version changed |
+| `shadow_process_exited` | the shadow worker process died unexpectedly |
+| `preempted_by_model_swap` | an upload needed the slot the shadow borrowed |
+| `api_shutting_down` | the API process is stopping |
+
+On stop, sampling ends immediately, already-sampled requests are allowed to
+settle (bounded by `SHADOW_SETTLE_TIMEOUT_SECONDS`; any that do not settle are
+counted as `uncomparable` with reason `not_settled_before_timeout`), and only
+then is the shadow process stopped. Its slot is released only after the OS
+process has actually exited (`process_exited` / `slot_released` report this),
+so the two-process cap is never exceeded. A model upload is never blocked by a
+shadow: instead the shadow is preempted, settled and stopped first.
+
+The evaluation is held in the API process (single-writer, like the registry);
+results survive until the process restarts, and the most recent 100
+evaluations are retained. `snapshot`-style persistence is intentionally not
+added: a shadow sample is meaningless across a restart, since the baseline
+version may have changed.
+
 ## Demo scenarios
 
 1. **Normal swap.** Upload `examples/models/v1.json`, infer, upload `v2`,
@@ -129,6 +186,12 @@ Two fixed slots, `slot-0` and `slot-1`, are the two-process budget.
    becomes active and the slow version goes `draining`. A third upload returns
    429 while the slow computation still runs. After it finishes the slot is
    released and the upload succeeds.
+4. **Shadow evaluation.** With a model active, create an evaluation with a
+   compatible candidate and `sample_limit: 3`, then send three `/infer`
+   requests. The official responses are unchanged; `GET
+   /admin/shadow-evaluations/{id}` shows `agreed` / `disagreed` /
+   `uncomparable` and the reason the evaluation ended. Try creating a second
+   evaluation while the first owns the free slot: 429.
 
 `python examples/demo.py <base-url>` runs all three end to end.
 
@@ -146,14 +209,19 @@ Two fixed slots, `slot-0` and `slot-1`, are the two-process budget.
 ```
 app/
   main.py             API, swap orchestration, drain loop, status
+  shadow.py           shadow evaluation: slot borrowing, mirrored probes, stats
   process_manager.py  shared registry/state machine + worker process handles
   worker.py           per-versionHTTP server (one process per version)
   worker_launcher.py  process entry point: load artifact, bind, serve, handshake
   models.py           artifact validation, NumPy scoring
 tests/
   test_models.py          artifact validation + scoring
-  test_registry.py        state machine, claims, drain gate, crash reclaim
+  test_registry.py        state machine, claims, drain gate, crash reclaim,
+                          shadow slot accounting
   test_api_integration.py real API + real worker processes
+  test_shadow_integration.py real shadow candidate process: agreement,
+                          disagreement, 504 settlement, candidate crash,
+                          429 capacity, swap preemption, stop/limit
 examples/
   demo.py, models/*.json
 ```
@@ -166,5 +234,8 @@ examples/
 | `DEFAULT_INFER_TIMEOUT_MS` | `5000` | client wait when `timeout_ms` is omitted |
 | `SWAP_WAIT_SECONDS` | `3` | how long an upload waits for a draining slot before 429 |
 | `SHUTDOWN_GRACE_SECONDS` | `20` | how long shutdown waits for in-flight work |
+| `SHADOW_PROBE_TIMEOUT_SECONDS` | `30` | per-mirrored-request timeout for the candidate |
+| `SHADOW_SETTLE_TIMEOUT_SECONDS` | `60` | how long a stop waits for sampled requests to settle |
+| `SHADOW_MAX_CONCURRENCY` | `32` | in-flight mirror probes per API process |
 | `BOOTSTRAP_VERSION` / `BOOTSTRAP_MODEL` | unset | optionally load one artifact at startup |
 | `LOG_LEVEL` | `INFO` | logging |

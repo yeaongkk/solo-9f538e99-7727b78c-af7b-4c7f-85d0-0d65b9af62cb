@@ -212,3 +212,87 @@ def test_dead_active_worker_releases_slot(registry):
     assert registry.active_version() is None
     assert registry.has_capacity()
     assert registry.version_info("v1")["state"] == VERSION_FAILED
+
+
+# ---------------------------------------------------------------------------
+# Shadow slot accounting (shares the same two-process budget)
+# ---------------------------------------------------------------------------
+
+
+def test_shadow_reserves_only_idle_slot_and_is_not_a_version(registry):
+    _load(registry, "v1")
+    _activate(registry, "v1")
+    slot_id = registry.reserve_shadow_slot("eval-1", "cand")
+    assert slot_id == "slot-1"
+    snapshot = registry.snapshot()
+    # The candidate never enters the model version registry.
+    assert "cand" not in snapshot["versions"]
+    shadow_slot = next(s for s in snapshot["slots"] if s["slot_id"] == slot_id)
+    assert shadow_slot["role"] == "shadow"
+    assert shadow_slot["process_state"] == "shadow"
+    assert shadow_slot["shadow_id"] == "eval-1"
+    assert snapshot["slots_in_use"] == 2
+    # An active version is unaffected by the shadow reservation.
+    assert registry.active_version() == "v1"
+
+
+def test_shadow_refused_when_no_slot_free(registry):
+    _load(registry, "v1")
+    _activate(registry, "v1")
+    _load(registry, "v2")
+    _activate(registry, "v2", old="v1")
+    with pytest.raises(NoCapacity):
+        registry.reserve_shadow_slot("eval-1", "cand")
+    assert registry.active_version() == "v2"
+
+
+def test_shadow_slots_are_bounded_by_the_two_process_cap(registry):
+    _load(registry, "v1")
+    _activate(registry, "v1")
+    registry.reserve_shadow_slot("eval-1", "cand")
+    # The active version plus one shadow already use both slots.
+    with pytest.raises(NoCapacity):
+        registry.reserve_shadow_slot("eval-2", "cand2")
+
+
+def test_shadow_slot_release_requires_exit_and_zero_probes(registry):
+    _load(registry, "v1")
+    _activate(registry, "v1")
+    slot_id = registry.reserve_shadow_slot("eval-1", "cand")
+    assert registry.shadow_probe_started(slot_id, "eval-1") is True
+    # A live process cannot release the slot, and neither can a probe.
+    assert registry.release_shadow_slot(slot_id, "eval-1", process_exited=False) is False
+    assert registry.release_shadow_slot(slot_id, "eval-1", process_exited=True) is False
+    registry.shadow_probe_completed(slot_id, "eval-1")
+    assert registry.release_shadow_slot(slot_id, "eval-1", process_exited=True) is True
+    snapshot = registry.snapshot()
+    released = next(s for s in snapshot["slots"] if s["slot_id"] == slot_id)
+    assert released["process_state"] == "idle"
+    assert released["role"] == "model"
+    assert released["shadow_id"] is None
+    assert registry.has_capacity()
+    # Once released, a normal model swap can use the slot again.
+    registry.begin_swap("v1", "tok")
+    assert registry.reserve_any_slot("v2") == slot_id
+    registry.end_swap("v1", "tok")
+
+
+def test_shadow_slot_blocks_model_swap_until_released(registry):
+    _load(registry, "v1")
+    _activate(registry, "v1")
+    slot_id = registry.reserve_shadow_slot("eval-1", "cand")
+    with pytest.raises(NoCapacity):
+        registry.reserve_any_slot("v2")
+    registry.release_shadow_slot(slot_id, "eval-1", process_exited=True)
+    registry.begin_swap("v1", "tok")
+    assert registry.reserve_any_slot("v2") == slot_id
+    registry.end_swap("v1", "tok")
+
+
+def test_shadow_release_ignores_wrong_owner(registry):
+    _load(registry, "v1")
+    _activate(registry, "v1")
+    slot_id = registry.reserve_shadow_slot("eval-1", "cand")
+    assert registry.shadow_probe_started(slot_id, "other") is False
+    assert registry.release_shadow_slot(slot_id, "other", process_exited=True) is False
+    assert registry.release_shadow_slot(slot_id, "eval-1", process_exited=True) is True

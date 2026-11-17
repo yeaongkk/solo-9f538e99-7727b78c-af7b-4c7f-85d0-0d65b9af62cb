@@ -12,6 +12,11 @@ services:
       # before the upload is refused with 429.
       SWAP_WAIT_SECONDS: "3"
       SHUTDOWN_GRACE_SECONDS: "20"
+      # Shadow evaluation: per-probe timeout, how long a stop waits for
+      # already-sampled requests to settle, and probe concurrency.
+      SHADOW_PROBE_TIMEOUT_SECONDS: "30"
+      SHADOW_SETTLE_TIMEOUT_SECONDS: "60"
+      SHADOW_MAX_CONCURRENCY: "32"
       LOG_LEVEL: INFO
       # Optional: load an existing artifact at startup.
       # BOOTSTRAP_VERSION: v1

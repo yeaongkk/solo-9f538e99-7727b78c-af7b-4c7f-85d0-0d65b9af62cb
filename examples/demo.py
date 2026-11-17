@@ -102,6 +102,42 @@ def main() -> int:
         time.sleep(0.5)
     show("upload v4 now", client.post("/admin/models", json=artifact("v4", W2)))
     slots()
+
+    print("\n== 6. shadow evaluation of a candidate ==")
+    time.sleep(0.5)
+    shadow = client.post(
+        "/admin/shadow-evaluations",
+        json={
+            "version": "candidate-a",
+            "weights": W2,
+            "bias": [0.0, 0.0, 0.0],
+            "labels": LABELS,
+            "sample_limit": 3,
+        },
+    )
+    show("create shadow evaluation", shadow)
+    if shadow.status_code == 201:
+        evaluation_id = shadow.json()["id"]
+        st = slots()
+        print(f"  slots while shadow runs: {st['slots_in_use']}/2")
+        for _ in range(3):
+            show("infer (mirrored)", client.post("/infer", json={"features": FEATURES}))
+            time.sleep(0.1)
+        deadline = time.time() + 15
+        ev = {}
+        while time.time() < deadline:
+            ev = client.get(f"/admin/shadow-evaluations/{evaluation_id}").json()
+            if ev["state"] in ("completed", "failed"):
+                break
+            time.sleep(0.2)
+        print(
+            "  shadow result:"
+            f" state={ev.get('state')} reason={ev.get('termination_reason')}"
+            f" agreed={ev.get('agreed')} disagreed={ev.get('disagreed')}"
+            f" uncomparable={ev.get('uncomparable')}"
+            f" agreement_rate={ev.get('agreement_rate')}"
+            f" slot_released={ev.get('slot_released')}"
+        )
     return 0
 
 

@@ -50,6 +50,13 @@ STATE_LOADING = "loading"
 STATE_ACTIVE = "active"
 STATE_DRAINING = "draining"
 STATE_IDLE = "idle"
+# A slot borrowed by a shadow evaluation.  Shadow slots are *not* model
+# versions: they never appear in ``_versions``, can never become active, and
+# are reclaimed by the shadow coordinator only after the OS process is gone.
+STATE_SHADOW = "shadow"
+
+ROLE_MODEL = "model"
+ROLE_SHADOW = "shadow"
 
 VERSION_LOADING = "loading"
 VERSION_ACTIVE = "active"
@@ -69,6 +76,10 @@ class SwapConflict(RuntimeError):
 
 class NoActiveModel(RuntimeError):
     """Inference was requested before any model became active."""
+
+
+class ShadowConflict(RuntimeError):
+    """A shadow evaluation is already using the free slot."""
 
 
 class FeatureMismatch(ValueError):
@@ -96,6 +107,8 @@ class Registry:
             self._slots[slot_id] = {
                 "slot_id": slot_id,
                 "version": None,
+                "role": ROLE_MODEL,
+                "shadow_id": None,
                 "process_state": STATE_IDLE,
                 "pid": None,
                 "in_flight": 0,
@@ -148,6 +161,138 @@ class Registry:
             return any(
                 s["process_state"] == STATE_IDLE for s in self._slots.values()
             )
+
+    def shadow_slot_info(self, shadow_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            for slot in self._slots.values():
+                if (
+                    slot["process_state"] == STATE_SHADOW
+                    and slot.get("shadow_id") == shadow_id
+                ):
+                    return dict(slot)
+            return None
+
+    # ------------------------------------------------------------------
+    # Shadow evaluation slot (borrowed from the same two-process budget)
+    # ------------------------------------------------------------------
+    def reserve_shadow_slot(self, shadow_id: str, candidate_version: str) -> str:
+        """Atomically borrow one idle slot for a shadow model process.
+
+        A shadow slot never enters ``_versions``, so it can never become the
+        active version.  It still counts against the two-process budget: the
+        reservation is refused when both slots are occupied.  No waiting is
+        done here -- the caller is expected to reject immediately when no slot
+        is free.
+        """
+        with self._lock:
+            free = sorted(
+                sid
+                for sid, s in self._slots.items()
+                if s["process_state"] == STATE_IDLE
+            )
+            if not free:
+                raise NoCapacity(
+                    "both model process slots are occupied (loading/active/"
+                    "draining/shadow); no slot is free for a shadow evaluation"
+                )
+            slot_id = free[0]
+            now = time.time()
+            slot = dict(self._slots[slot_id])
+            slot.update(
+                version=candidate_version,
+                role=ROLE_SHADOW,
+                shadow_id=shadow_id,
+                process_state=STATE_SHADOW,
+                pid=None,
+                in_flight=0,
+                accepted=0,
+                completed=0,
+                started_at=now,
+                idle_since=None,
+                generation=slot["generation"] + 1,
+            )
+            self._slots[slot_id] = slot
+            return slot_id
+
+    def set_shadow_pid(self, slot_id: str, shadow_id: str, pid: int) -> bool:
+        with self._lock:
+            slot = self._slots.get(slot_id)
+            if (
+                slot is None
+                or slot.get("role") != ROLE_SHADOW
+                or slot.get("shadow_id") != shadow_id
+            ):
+                return False
+            slot = dict(slot)
+            slot["pid"] = pid
+            self._slots[slot_id] = slot
+            return True
+
+    def shadow_probe_started(self, slot_id: str, shadow_id: str) -> bool:
+        with self._lock:
+            slot = self._slots.get(slot_id)
+            if (
+                slot is None
+                or slot.get("role") != ROLE_SHADOW
+                or slot.get("shadow_id") != shadow_id
+            ):
+                return False
+            slot = dict(slot)
+            slot["in_flight"] += 1
+            slot["accepted"] += 1
+            self._slots[slot_id] = slot
+            return True
+
+    def shadow_probe_completed(self, slot_id: str, shadow_id: str) -> None:
+        with self._lock:
+            slot = self._slots.get(slot_id)
+            if (
+                slot is None
+                or slot.get("role") != ROLE_SHADOW
+                or slot.get("shadow_id") != shadow_id
+            ):
+                return
+            slot = dict(slot)
+            slot["in_flight"] = max(0, slot["in_flight"] - 1)
+            slot["completed"] += 1
+            self._slots[slot_id] = slot
+
+    def release_shadow_slot(self, slot_id: str, shadow_id: str, process_exited: bool) -> bool:
+        """Return a shadow slot to the model pool.
+
+        ``process_exited`` must be true: the slot becomes reusable only once
+        the shadow worker's OS process is actually gone.  Probe accounting must
+        also be settled first.
+        """
+        if not process_exited:
+            return False
+        with self._lock:
+            slot = self._slots.get(slot_id)
+            if (
+                slot is None
+                or slot.get("role") != ROLE_SHADOW
+                or slot.get("shadow_id") != shadow_id
+            ):
+                return False
+            if slot["in_flight"] != 0:
+                return False
+            if slot["process_state"] != STATE_SHADOW:
+                return False
+            slot = dict(slot)
+            slot.update(
+                version=None,
+                role=ROLE_MODEL,
+                shadow_id=None,
+                process_state=STATE_IDLE,
+                pid=None,
+                in_flight=0,
+                accepted=0,
+                completed=0,
+                started_at=None,
+                idle_since=time.time(),
+            )
+            self._slots[slot_id] = slot
+            return True
 
     # ------------------------------------------------------------------
     # Admission / registration
@@ -262,8 +407,18 @@ class Registry:
                 slot["pid"] = pid
                 self._slots[info["slot_id"]] = slot
 
-    def set_model_shape(self, version: str, n_features: int, n_classes: int) -> None:
-        """Record the candidate's input/output dimensions for request validation."""
+    def set_model_shape(
+        self,
+        version: str,
+        n_features: int,
+        n_classes: int,
+        labels: Optional[list] = None,
+    ) -> None:
+        """Record the candidate's input/output dimensions for request validation.
+
+        ``labels`` is captured so a shadow evaluation can verify that a
+        candidate's label set matches the active version without guessing.
+        """
         with self._lock:
             info = self._versions.get(version)
             if info is None:
@@ -271,6 +426,8 @@ class Registry:
             info = dict(info)
             info["n_features"] = int(n_features)
             info["n_classes"] = int(n_classes)
+            if labels is not None:
+                info["labels"] = list(labels)
             self._versions[version] = info
 
     def mark_candidate_tested(self, version: str) -> None:

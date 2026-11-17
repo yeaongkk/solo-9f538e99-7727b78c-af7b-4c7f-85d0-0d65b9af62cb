@@ -145,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
                 extra={
                     "n_features": model.n_features,
                     "n_classes": model.n_classes,
+                    "labels": list(model.labels),
                     "load_seconds": round(load_seconds, 3),
                 },
             )
